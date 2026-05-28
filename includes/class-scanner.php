@@ -1,7 +1,7 @@
 <?php
 defined('ABSPATH') || exit;
 
-class PUS_Scanner {
+class MUD_Scanner {
 
     private $all_plugins = [];
     private $network_active_plugins = [];
@@ -13,7 +13,6 @@ class PUS_Scanner {
         $this->load_network_active_plugins();
         $this->load_sites();
         $this->load_site_active_plugins();
-
         return $this->build_report();
     }
 
@@ -38,11 +37,10 @@ class PUS_Scanner {
 
     private function load_site_active_plugins() {
         $this->site_active_plugins = [];
-
         foreach ($this->sites as $site_id) {
-            switch_to_blog($site_id);
+            switch_to_blog((int) $site_id);
             $active = get_option('active_plugins', []);
-            $this->site_active_plugins[$site_id] = !empty($active) ? $active : [];
+            $this->site_active_plugins[$site_id] = !empty($active) ? (array) $active : [];
             restore_current_blog();
         }
     }
@@ -52,15 +50,19 @@ class PUS_Scanner {
         if ($slug === '.') {
             $slug = pathinfo($plugin_file, PATHINFO_FILENAME);
         }
-        return $slug;
+        return sanitize_title($slug);
     }
 
-    private function plugin_has_db_footprint($plugin_file) {
+    private function get_prefix($slug) {
+        return str_replace('-', '_', $slug);
+    }
+
+    private function get_plugin_footprint($plugin_file) {
         global $wpdb;
 
-        $slug = $this->get_slug($plugin_file);
-        $prefix = str_replace('-', '_', sanitize_title($slug));
-        $like = '%' . $wpdb->esc_like($slug) . '%';
+        $slug      = $this->get_slug($plugin_file);
+        $prefix    = $this->get_prefix($slug);
+        $like_slug = '%' . $wpdb->esc_like($slug) . '%';
 
         $found = [
             'options'    => [],
@@ -68,18 +70,15 @@ class PUS_Scanner {
             'post_types' => [],
         ];
 
-        $option_names = $wpdb->get_col(
-            $wpdb->prepare("SELECT DISTINCT option_name FROM {$wpdb->options} WHERE option_name LIKE %s", $like)
+        $option_names = $wpdb->get_col( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $wpdb->prepare("SELECT DISTINCT option_name FROM {$wpdb->options} WHERE option_name LIKE %s", $like_slug)
         );
         foreach ($option_names as $opt) {
-            if (stripos($opt, $slug) !== false || stripos($opt, $prefix) !== false) {
-                $found['options'][] = $opt;
-            }
+            $found['options'][] = $opt;
         }
 
-        $tables = $wpdb->get_results("SHOW TABLES", ARRAY_N);
-        foreach ($tables as $t) {
-            $table_name = $t[0];
+        $all_tables = $wpdb->get_col("SHOW TABLES"); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+        foreach ($all_tables as $table_name) {
             if (stripos($table_name, $slug) !== false || stripos($table_name, $prefix) !== false) {
                 $found['tables'][] = $table_name;
             }
@@ -88,11 +87,11 @@ class PUS_Scanner {
         $post_types = get_post_types([], 'objects');
         foreach ($post_types as $pt) {
             if (stripos($pt->name, $slug) !== false || stripos($pt->name, $prefix) !== false) {
-                $count = $wpdb->get_var(
+                $count = (int) $wpdb->get_var( // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
                     $wpdb->prepare("SELECT COUNT(*) FROM {$wpdb->posts} WHERE post_type = %s", $pt->name)
                 );
                 if ($count > 0) {
-                    $found['post_types'][] = $pt->name . ' (' . $count . ' ' . __('posts', 'plugin-usage-scanner') . ')';
+                    $found['post_types'][] = $pt->name . ' (' . $count . ' ' . __('posts', 'multisite-usage-detector') . ')';
                 }
             }
         }
@@ -100,7 +99,6 @@ class PUS_Scanner {
         if (!empty($found['options']) || !empty($found['tables']) || !empty($found['post_types'])) {
             return $found;
         }
-
         return false;
     }
 
@@ -114,7 +112,7 @@ class PUS_Scanner {
 
             foreach ($this->site_active_plugins as $site_id => $plugins) {
                 if (in_array($plugin_file, $plugins, true)) {
-                    $active_sites[] = $site_id;
+                    $active_sites[] = (int) $site_id;
                 }
             }
 
@@ -122,7 +120,7 @@ class PUS_Scanner {
 
             $db_footprint = false;
             if (!$is_active_anywhere) {
-                $db_footprint = $this->plugin_has_db_footprint($plugin_file);
+                $db_footprint = $this->get_plugin_footprint($plugin_file);
             }
 
             $report[$plugin_file] = [
@@ -139,11 +137,10 @@ class PUS_Scanner {
                 'can_uninstall'      => !$is_active_anywhere && !$db_footprint,
             ];
         }
-
         return $report;
     }
 
-    public function get_all_plugins_sorted($report) {
+    public function get_plugins_sorted($report) {
         $sorted = $report;
         uasort($sorted, function ($a, $b) {
             if ($a['is_active'] !== $b['is_active']) {
@@ -159,7 +156,10 @@ class PUS_Scanner {
 
     public function uninstall_plugin($plugin_file) {
         if (!current_user_can('manage_network_plugins')) {
-            return new WP_Error('permission', __('You do not have permission.', 'plugin-usage-scanner'));
+            return new WP_Error(
+                'mud_permission',
+                __('You do not have permission to uninstall plugins.', 'multisite-usage-detector')
+            );
         }
 
         if (!function_exists('get_plugins')) {
@@ -174,15 +174,14 @@ class PUS_Scanner {
 
         $plugins = get_plugins();
         if (!isset($plugins[$plugin_file])) {
-            return new WP_Error('not_found', __('Plugin not found.', 'plugin-usage-scanner'));
+            return new WP_Error('mud_not_found', __('Plugin not found.', 'multisite-usage-detector'));
         }
 
         if (is_plugin_active_for_network($plugin_file)) {
             deactivate_plugins($plugin_file, false, true);
         }
-
         foreach ($this->sites as $site_id) {
-            switch_to_blog($site_id);
+            switch_to_blog((int) $site_id);
             if (is_plugin_active($plugin_file)) {
                 deactivate_plugins($plugin_file, false, false);
             }
@@ -196,7 +195,6 @@ class PUS_Scanner {
         if (is_wp_error($result)) {
             return $result;
         }
-
         return true;
     }
 
@@ -204,30 +202,35 @@ class PUS_Scanner {
         global $wpdb;
 
         if (!current_user_can('manage_network_plugins')) {
-            return new WP_Error('permission', __('You do not have permission.', 'plugin-usage-scanner'));
+            return new WP_Error(
+                'mud_permission',
+                __('You do not have permission to remove database data.', 'multisite-usage-detector')
+            );
         }
 
-        $footprint = $this->plugin_has_db_footprint($plugin_file);
+        $footprint = $this->get_plugin_footprint($plugin_file);
         if (!$footprint) {
-            return new WP_Error('no_data', __('No leftover data found for this plugin.', 'plugin-usage-scanner'));
+            return new WP_Error(
+                'mud_no_data',
+                __('No leftover data found for this plugin.', 'multisite-usage-detector')
+            );
         }
 
         $removed = [];
 
         foreach ($footprint['options'] as $opt) {
-            $wpdb->delete($wpdb->options, ['option_name' => $opt]);
-            $removed[] = __('Option', 'plugin-usage-scanner') . ': ' . $opt;
+            $wpdb->delete($wpdb->options, ['option_name' => $opt], ['%s']); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $removed[] = __('Option', 'multisite-usage-detector') . ': ' . $opt;
         }
-
         foreach ($footprint['tables'] as $table) {
-            $wpdb->query("DROP TABLE IF EXISTS `{$table}`");
-            $removed[] = __('Table', 'plugin-usage-scanner') . ': ' . $table;
+            $safe_table = str_replace('`', '``', $table);
+            $wpdb->query("DROP TABLE IF EXISTS `{$safe_table}`"); // phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.DirectDatabaseQuery.SchemaChange,WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,PluginCheck.Security.DirectDB.UnescapedDBParameter
+            $removed[] = __('Table', 'multisite-usage-detector') . ': ' . $table;
         }
-
         foreach ($footprint['post_types'] as $pt_info) {
             $pt = explode(' ', $pt_info)[0];
-            $wpdb->delete($wpdb->posts, ['post_type' => $pt]);
-            $removed[] = __('Post Type', 'plugin-usage-scanner') . ': ' . $pt;
+            $wpdb->delete($wpdb->posts, ['post_type' => $pt], ['%s']); // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching
+            $removed[] = __('Post Type', 'multisite-usage-detector') . ': ' . $pt;
         }
 
         return $removed;
